@@ -71,9 +71,11 @@ const MODELS = [
   // and 240 h of forecast; no land mask, land is nodata. Row 0 is at 80° S and column 0 at 180° W, as
   // in Copernicus' files (Open-Meteo's metadata puts the cells half a step further north-east).
   model({ key: 'smoc', source: 'meteofrance_currents', variables: CURRENTS, srcLat0: -80, srcLon0: -180, dlat: 1 / 12, srcNy: 2041, srcNx: 4320, mask: false }),
-  // ECMWF IFS HRES, 9 km on its O1280 grid, interpolated to 0.1°. All four runs: 00 and 12 UTC reach
-  // +360 h (hourly to +90 h, then 3- and 6-hourly), 06 and 18 UTC +144 h.
-  model({ key: 'ecmwf-ifs', source: 'ecmwf_ifs', variables: WIND, srcLat0: -90, srcLon0: -180, dlat: 0.1, srcNy: 1801, srcNx: 3600, gaussian: 1280 }),
+  // ECMWF IFS HRES, 9 km on its O1280 grid, interpolated to 0.1°. 00 and 12 UTC reach +360 h (hourly
+  // to +90 h, then 3- and 6-hourly), 06 and 18 UTC only +144 h. Only the long runs are prepared, cut at
+  // +240 h, the first 10 days the app shows (KOL-113).
+  model({ key: 'ecmwf-ifs', source: 'ecmwf_ifs', variables: WIND, srcLat0: -90, srcLon0: -180, dlat: 0.1, srcNy: 1801, srcNx: 3600, gaussian: 1280,
+    runHours: [0, 12], maxLead: 240 }),
 ];
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -115,7 +117,8 @@ async function getJson(url, missingOk = false) {
 const usable = (m, meta) => meta?.completed && m.variables.every((v) => meta.variables?.includes(v.name))
   && (!m.runHours || m.runHours.includes(new Date(parseTime(meta.reference_time) * 1000).getUTCHours()));
 
-// newest complete run at one of the model's run hours (the same choice the app makes)
+// newest complete run at one of the model's run hours (the same choice the app makes), its hours cut
+// at maxLead hours after the run
 async function findRun(m) {
   let meta = await getJson(`${S3_ROOT}/data_spatial/${m.source}/latest.json`);
   let ref = parseTime(meta.reference_time);
@@ -125,7 +128,9 @@ async function findRun(m) {
     const hourOk = !m.runHours || m.runHours.includes(new Date(ref * 1000).getUTCHours());
     meta = hourOk ? await getJson(`${runUrl(m, ref)}/meta.json`, true) : null;
   }
-  return { run: parseTime(meta.reference_time), times: meta.valid_times.map(parseTime), published: meta.last_modified_time };
+  const run = parseTime(meta.reference_time);
+  const times = meta.valid_times.map(parseTime).filter((t) => !m.maxLead || t <= run + m.maxLead * 3600);
+  return { run, times, published: meta.last_modified_time };
 }
 
 // ---------------------------------------------------------------- reading .om files
@@ -273,8 +278,9 @@ async function buildModel(m, manifest) {
     console.error(`${m.key} ${stamp(run)}: up to date`);
   }
 
-  entry.runs.sort((a, b) => b.run - a.run);
-  entry.runs = entry.runs.slice(0, KEEP_RUNS);
+  // runs built before the model got its run hours (ECMWF's 06/18 UTC ones) are dropped
+  const atRunHour = (r) => !m.runHours || m.runHours.includes(new Date(r.run * 1000).getUTCHours());
+  entry.runs = entry.runs.filter(atRunHour).sort((a, b) => b.run - a.run).slice(0, KEEP_RUNS);
   const keep = new Set(entry.runs.map((r) => stamp(r.run)));
   for (const name of fs.readdirSync(dir)) {
     if (/^\d{8}T\d{4}Z$/.test(name) && !keep.has(name)) {
