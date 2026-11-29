@@ -11,12 +11,20 @@ here does that once per new run and publishes the result compactly:
 |---|---|---|---|---|
 | AROME HD (Météo-France, 1.3 km) | 561 × 1001 | 52 | ~0.5 MB | ~26 MB |
 | ICON-EU (DWD, 7 km) | 91 × 161 | 93 | ~20 KB | ~2 MB |
+| ECMWF IFS (9 km, on a 0.1° grid) | 57 × 101 | 145 (109 at 06/18 UTC) | ~9 KB | ~1.3 MB |
 | EWAM waves (DWD, 0.05° × 0.1°) | 113 × 101 | 79 | ~40 KB | ~3 MB |
 | SMOC currents (Copernicus Marine, 1/12°) | 68 × 121 | 264 | ~5 KB | ~1.3 MB |
 
 The values are the same as on Open-Meteo, at the steps it stores them in:
 
-- **Wind** (AROME HD, ICON-EU): u, v and gusts at 10 m, 0.1 m/s.
+- **Wind** (AROME HD, ICON-EU, ECMWF IFS): u, v and gusts at 10 m, 0.1 m/s.
+- **ECMWF IFS** (`ecmwf_ifs`, the 9 km HRES; runs at 00 and 12 UTC to +360 h, at 06 and 18 UTC to +144 h, hourly
+  to +90 h and then 3- and 6-hourly): Open-Meteo stores it on ECMWF's own octahedral reduced Gaussian grid
+  (O1280), one dimension of points latitude by latitude, rather than a regular lat/lon grid. `gaussian.mjs`
+  interpolates it bilinearly onto a regular 0.1° grid (along the two Gaussian latitudes either side, then
+  between them); `rows` and `cols` in the manifest are of a global 0.1° grid starting at 90° S and 180° W. The land
+  mask is water where at least half the interpolation weight falls on water points. The app reads ECMWF only
+  from these files: it has no regular grid on Open-Meteo to fall back to.
 - **Waves** (EWAM, runs at 00 and 12 UTC to +78 h): height (0.02 m), period (0.05 s) and direction they come from (1°), for the
   total sea, the swell and the wind waves. Land is nodata. The app reads the total sea (the first three variables) for
   its wave layer, routing and calibration; swell and wind waves aren't used yet.
@@ -33,7 +41,7 @@ The values are the same as on Open-Meteo, at the steps it stores them in:
 `.github/workflows/prepare.yml` runs every 10 minutes (GitHub often starts scheduled jobs a few minutes late, and
 under load may skip one):
 
-1. `build.mjs` looks up the newest complete run of each model (AROME HD, ICON-EU, EWAM, SMOC) on Open-Meteo's open-data bucket.
+1. `build.mjs` looks up the newest complete run of each model (AROME HD, ICON-EU, ECMWF IFS, EWAM, SMOC) on Open-Meteo's open-data bucket.
 2. For a run it hasn't built yet, it reads the area (38.4–44.0° N, 0–10° E) out of every hour's `.om` file and writes one
    file per hour, plus the land mask once.
 3. If anything changed, or the live site differs from the built one, the site is published on GitHub Pages. The newest two runs of each model are kept, so a download
@@ -68,6 +76,6 @@ Locally: `npm ci && node build.mjs site`. `MODELS=smoc,ewam node build.mjs site`
 ## Licence
 
 The forecast data is from [Open-Meteo](https://open-meteo.com) (CC BY 4.0), based on Météo-France AROME HD,
-DWD ICON-EU and DWD EWAM. The currents are generated using E.U. Copernicus Marine Service information
+DWD ICON-EU, ECMWF IFS (ECMWF open data, CC BY 4.0) and DWD EWAM. The currents are generated using E.U. Copernicus Marine Service information
 (GLOBAL_ANALYSISFORECAST_PHY_001_024, SMOC; [doi:10.48670/moi-00016](https://doi.org/10.48670/moi-00016)), whose
 licence allows free use, also commercial, with that attribution.

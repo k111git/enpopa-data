@@ -6,6 +6,8 @@
 // total sea, and checks their names and scales in the manifest (its web/engine/waves.js). And it
 // does the surface currents of Copernicus Marine's global SMOC (Mercator Ocean, 1/12°, with tides and
 // wave drift), which Open-Meteo mirrors as meteofrance_currents (the app's web/engine/currents.js).
+// ECMWF's IFS (9 km) is on a reduced Gaussian grid on Open-Meteo, not a regular one; it is interpolated
+// onto a regular 0.1° grid here (gaussian.mjs), and the app only reads it from these files.
 //
 // File format (version 1), for each hour <model>/<run>/<valid>.bin:
 //   raw deflate of, for each variable in turn, the int16 grid (ny rows south to north, nx
@@ -22,6 +24,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { BlockCacheBackend, LruBlockCache, OmDataType, OmFileReader, OmHttpBackend } from '@openmeteo/file-reader';
+import { octahedral, regrid, regridPlan } from './gaussian.mjs';
 
 const SITE = path.resolve(process.argv[2] || 'site');
 const S3_ROOT = 'https://openmeteo.s3.amazonaws.com';
@@ -42,16 +45,21 @@ const KEEP_RUNS = 2;       // per model: the newest and the one before, for down
 const PARALLEL = 6;        // hours read at once
 
 const round6 = (x) => Math.round(x * 1e6) / 1e6;
-// dlat/dlon: grid spacing (the same unless the grid isn't square, like EWAM's)
+// dlat/dlon: grid spacing (the same unless the grid isn't square, like EWAM's).
+// gaussian: N of the octahedral reduced Gaussian grid the source is on (ECMWF's O1280); the regular
+// grid given (srcLat0 ... srcNx) is then the one it is interpolated onto, global so rows and cols work
+// as for the others.
 function model(def) {
   const { srcLat0, srcLon0, dlat, dlon = dlat, srcNy, srcNx } = def;
   const [s, n, w, e] = WINDOW;
   const rows = [Math.max(0, Math.round((s - srcLat0) / dlat)), Math.min(srcNy, Math.round((n - srcLat0) / dlat) + 1)];
   const cols = [Math.max(0, Math.round((w - srcLon0) / dlon)), Math.min(srcNx, Math.round((e - srcLon0) / dlon) + 1)];
-  return {
+  const m = {
     mask: true, ...def, dlon, rows, cols, ny: rows[1] - rows[0], nx: cols[1] - cols[0],
     lat0: round6(srcLat0 + rows[0] * dlat), lon0: round6(srcLon0 + cols[0] * dlon),
   };
+  if (m.gaussian) m.plan = regridPlan(octahedral(m.gaussian), m);
+  return m;
 }
 
 const MODELS = [
@@ -63,6 +71,9 @@ const MODELS = [
   // and 240 h of forecast; no land mask, land is nodata. Row 0 is at 80° S and column 0 at 180° W, as
   // in Copernicus' files (Open-Meteo's metadata puts the cells half a step further north-east).
   model({ key: 'smoc', source: 'meteofrance_currents', variables: CURRENTS, srcLat0: -80, srcLon0: -180, dlat: 1 / 12, srcNy: 2041, srcNx: 4320, mask: false }),
+  // ECMWF IFS HRES, 9 km on its O1280 grid, interpolated to 0.1°. All four runs: 00 and 12 UTC reach
+  // +360 h (hourly to +90 h, then 3- and 6-hourly), 06 and 18 UTC +144 h.
+  model({ key: 'ecmwf-ifs', source: 'ecmwf_ifs', variables: WIND, srcLat0: -90, srcLon0: -180, dlat: 0.1, srcNy: 1801, srcNx: 3600, gaussian: 1280 }),
 ];
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -156,6 +167,33 @@ function readFields(url, names, rows, cols) {
   }));
 }
 
+// The same for a model on a Gaussian grid: each variable's points along the plan's ranges (the
+// root variable's if names is null), interpolated onto the model's regular grid
+function readGaussian(url, names, plan) {
+  const readAll = async (v) => {
+    const ranges = plan.ranges.map((q) => [{ start: 0, end: 1 }, q]);
+    await Promise.all(ranges.map((r) => v.readPrefetch({ ranges: r })));
+    const out = new Float32Array(plan.size);
+    let at = 0;
+    for (const r of ranges) {
+      const a = await slot(() => v.read({ type: OmDataType.FloatArray, ranges: r, prefetch: false }));
+      out.set(a, at);
+      at += a.length;
+    }
+    return out;
+  };
+  return retry(() => withReader(url, async (root) => {
+    if (!names) return [await readAll(root)];
+    return Promise.all(names.map(async (name) => {
+      const v = await root.getChildByName(name);
+      if (!v) return new Float32Array(plan.cells).fill(NaN);
+      try { return regrid(plan, await readAll(v)); } finally { v.dispose(); }
+    }));
+  }));
+}
+
+const read = (m, url, names) => (m.plan ? readGaussian(url, names, m.plan) : readFields(url, names, m.rows, m.cols));
+
 // ---------------------------------------------------------------- encoding
 
 export function encode(fields, ny, nx, scales) {
@@ -196,9 +234,17 @@ async function buildModel(m, manifest) {
 
   const maskFile = path.join(dir, 'mask.bin');
   if (m.mask && !fs.existsSync(maskFile)) {
-    const [height] = await readFields(`${S3_ROOT}/data/${m.source}/static/HSURF.om`, null, m.rows, m.cols);
-    const water = new Uint8Array(height.length);
-    for (let k = 0; k < height.length; k++) water[k] = height[k] === -999 ? 1 : 0;  // Open-Meteo marks water as -999
+    const url = `${S3_ROOT}/data/${m.source}/static/HSURF.om`;
+    let water;
+    if (m.plan) {
+      // water where the interpolation draws at least half from water points
+      const [height] = await readGaussian(url, null, m.plan);
+      water = Uint8Array.from(regrid(m.plan, height.map((h) => (h === -999 ? 1 : 0))), (f) => (f >= 0.5 ? 1 : 0));
+    } else {
+      const [height] = await read(m, url, null);
+      water = new Uint8Array(height.length);
+      for (let k = 0; k < height.length; k++) water[k] = height[k] === -999 ? 1 : 0;  // Open-Meteo marks water as -999
+    }
     writeAtomic(maskFile, zlib.deflateRawSync(water, { level: 9 }));
     changed = true;
   }
@@ -213,7 +259,7 @@ async function buildModel(m, manifest) {
       while (next < times.length) {
         const t = times[next++], file = path.join(runDir, `${stamp(t)}.bin`);
         if (fs.existsSync(file)) { bytes += fs.statSync(file).size; continue; }  // left by a cut-short build
-        const fields = await readFields(omUrl(m, run, t), m.variables.map((v) => v.name), m.rows, m.cols);
+        const fields = await read(m, omUrl(m, run, t), m.variables.map((v) => v.name));
         const buf = encode(fields, m.ny, m.nx, m.variables.map((v) => v.scale));
         writeAtomic(file, buf);
         bytes += buf.length;
@@ -268,7 +314,7 @@ async function main() {
     writeAtomic(file, JSON.stringify({
       format: FORMAT,
       generated: new Date().toISOString(),
-      attribution: 'Weather data by Open-Meteo.com (CC BY 4.0), from Météo-France AROME HD, DWD ICON-EU and DWD EWAM; '
+      attribution: 'Weather data by Open-Meteo.com (CC BY 4.0), from Météo-France AROME HD, DWD ICON-EU, ECMWF IFS and DWD EWAM; '
         + 'currents generated using E.U. Copernicus Marine Service information (Mercator Ocean SMOC)',
       ...manifest,
     }));
