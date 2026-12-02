@@ -44,7 +44,9 @@ under load may skip one):
 
 1. `build.mjs` looks up the newest complete run of each model (AROME HD, ICON-EU, ECMWF IFS, EWAM, SMOC) on Open-Meteo's open-data bucket.
 2. For a run it hasn't built yet, it reads the area (38.4–44.0° N, 0–10° E) out of every hour's `.om` file and writes one
-   file per hour, plus the land mask once.
+   file per hour, plus the land mask once. ECMWF IFS (reduced Gaussian grid, `gaussian.mjs`) and ICON-EU (DWD's
+   native triangular grid since 30 November 2026, `dwd_icon_eu_native`, `icon.mjs`) are interpolated onto regular
+   grids; ICON-EU onto the 0.0625° grid Open-Meteo had it on before, so its files are unchanged.
 3. If anything changed, or the live site differs from the built one, the site is published on GitHub Pages. The newest two runs of each model are kept, so a download
    that is under way when a new run arrives can finish.
 
