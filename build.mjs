@@ -25,6 +25,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { BlockCacheBackend, LruBlockCache, OmDataType, OmFileReader, OmHttpBackend } from '@openmeteo/file-reader';
 import { octahedral, regrid, regridPlan } from './gaussian.mjs';
+import { iconPlan } from './icon.mjs';
 
 const SITE = path.resolve(process.argv[2] || 'site');
 const S3_ROOT = 'https://openmeteo.s3.amazonaws.com';
@@ -49,6 +50,8 @@ const round6 = (x) => Math.round(x * 1e6) / 1e6;
 // gaussian: N of the octahedral reduced Gaussian grid the source is on (ECMWF's O1280); the regular
 // grid given (srcLat0 ... srcNx) is then the one it is interpolated onto, global so rows and cols work
 // as for the others.
+// native: the source is on DWD's native ICON grid (icon.mjs); the regular grid given is then the one it
+// is interpolated onto, the one Open-Meteo had it on before.
 function model(def) {
   const { srcLat0, srcLon0, dlat, dlon = dlat, srcNy, srcNx } = def;
   const [s, n, w, e] = WINDOW;
@@ -64,7 +67,10 @@ function model(def) {
 
 const MODELS = [
   model({ key: 'arome-hd', source: 'meteofrance_arome_france_hd', variables: WIND, srcLat0: 37.5, srcLon0: -12.0, dlat: 0.01, srcNy: 1791, srcNx: 2801 }),
-  model({ key: 'icon-eu', source: 'dwd_icon_eu', variables: WIND, srcLat0: 29.5, srcLon0: -23.5, dlat: 0.0625, srcNy: 657, srcNx: 1377, runHours: [0, 6, 12, 18] }),
+  // ICON-EU on its native grid (~6.5 km triangles) since 30 November 2026, interpolated onto the regular
+  // 0.0625° grid Open-Meteo had it on until then (dwd_icon_eu, no longer updated), so the files stay the same
+  model({ key: 'icon-eu', source: 'dwd_icon_eu_native', variables: WIND, srcLat0: 29.5, srcLon0: -23.5, dlat: 0.0625, srcNy: 657, srcNx: 1377,
+    runHours: [0, 6, 12, 18], native: true }),
   // runs at 00 and 12 UTC to +78 h; no land mask, land is nodata
   model({ key: 'ewam', source: 'dwd_ewam', variables: WAVES, srcLat0: 30.0, srcLon0: -10.5, dlat: 0.05, dlon: 0.1, srcNy: 721, srcNx: 526, mask: false }),
   // Copernicus SMOC currents: one run a day (00 UTC, out around 12 UTC), 24 h of analysis before it
@@ -172,9 +178,9 @@ function readFields(url, names, rows, cols) {
   }));
 }
 
-// The same for a model on a Gaussian grid: each variable's points along the plan's ranges (the
-// root variable's if names is null), interpolated onto the model's regular grid
-function readGaussian(url, names, plan) {
+// The same for a model on a Gaussian or native ICON grid: each variable's points along the plan's ranges
+// (the root variable's if names is null), interpolated onto the model's regular grid
+function readPlan(url, names, plan) {
   const readAll = async (v) => {
     const ranges = plan.ranges.map((q) => [{ start: 0, end: 1 }, q]);
     await Promise.all(ranges.map((r) => v.readPrefetch({ ranges: r })));
@@ -197,7 +203,7 @@ function readGaussian(url, names, plan) {
   }));
 }
 
-const read = (m, url, names) => (m.plan ? readGaussian(url, names, m.plan) : readFields(url, names, m.rows, m.cols));
+const read = (m, url, names) => (m.plan ? readPlan(url, names, m.plan) : readFields(url, names, m.rows, m.cols));
 
 // ---------------------------------------------------------------- encoding
 
@@ -236,6 +242,7 @@ const writeAtomic = (file, data) => {
 async function buildModel(m, manifest) {
   const dir = path.join(SITE, m.key);
   let changed = false;
+  if (m.native && !m.plan) m.plan = await iconPlan(`${S3_ROOT}/data/${m.source}/static/coordinates.om`, m);
 
   const maskFile = path.join(dir, 'mask.bin');
   if (m.mask && !fs.existsSync(maskFile)) {
@@ -243,7 +250,7 @@ async function buildModel(m, manifest) {
     let water;
     if (m.plan) {
       // water where the interpolation draws at least half from water points
-      const [height] = await readGaussian(url, null, m.plan);
+      const [height] = await readPlan(url, null, m.plan);
       water = Uint8Array.from(regrid(m.plan, height.map((h) => (h === -999 ? 1 : 0))), (f) => (f >= 0.5 ? 1 : 0));
     } else {
       const [height] = await read(m, url, null);
